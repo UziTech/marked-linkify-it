@@ -16,66 +16,117 @@ export default function markedLinkifyIt(options = {}) {
   addSchemas(linkify, schemas);
 
   return {
-    extensions: [{
-      name: 'autolink',
-      level: 'inline',
-      start: (src) => {
-        const link = getNextLink(linkify, src);
-
-        if (!link) {
-          return;
-        }
-
-        return link.index;
+    hooks: {
+      // Linkify the text tokens after marked has parsed the markdown, like
+      // markdown-it does. A link found in the source could swallow markdown
+      // syntax, because email addresses may contain ` * and ~.
+      processAllTokens(tokens) {
+        const childTokens = this.options.extensions?.childTokens;
+        linkifyTokens(tokens, linkify, childTokens, { inLink: false });
+        return tokens;
       },
-      tokenizer(src) {
-        if (this.lexer.state.inLink) {
-          return;
-        }
-
-        const link = getNextLink(linkify, src);
-
-        if (!link) {
-          return;
-        }
-
-        let raw;
-        if (link.index === 0) {
-          raw = link.raw;
-        } else if (link.index === 1 && src.charAt(0) === '<' && src.charAt(link.lastIndex) === '>') {
-          raw = `<${link.raw}>`;
-        }
-
-        if (!raw) {
-          return;
-        }
-
-        return {
-          type: 'link',
-          raw,
-          text: link.text,
-          href: link.url,
-          tokens: [
-            {
-              type: 'text',
-              raw: link.text,
-              text: link.text,
-            },
-          ],
-        };
-      },
-    }],
+    },
   };
 }
 
-function getNextLink(linkify, src) {
-  const match = linkify.match(src);
+// Walks the tokens in the same way as marked's walkTokens.
+function linkifyTokens(tokens, linkify, childTokens, state) {
+  for (const token of tokens) {
+    switch (token.type) {
+      case 'link':
+      case 'image': {
+        // Do not create links in link text.
+        break;
+      }
+      case 'html': {
+        // Only inline html tokens track whether they are inside an <a> tag.
+        if ('inLink' in token) {
+          state.inLink = token.inLink;
+        }
+        break;
+      }
+      case 'table': {
+        for (const cell of token.header) {
+          linkifyTokens(cell.tokens, linkify, childTokens, state);
+        }
+        for (const row of token.rows) {
+          for (const cell of row) {
+            linkifyTokens(cell.tokens, linkify, childTokens, state);
+          }
+        }
+        break;
+      }
+      case 'list': {
+        linkifyTokens(token.items, linkify, childTokens, state);
+        break;
+      }
+      default: {
+        if (childTokens?.[token.type]) {
+          for (const childTokensName of childTokens[token.type]) {
+            if (token[childTokensName]) {
+              linkifyTokens(token[childTokensName].flat(Infinity), linkify, childTokens, state);
+            }
+          }
+        } else if (token.tokens) {
+          linkifyTokens(token.tokens, linkify, childTokens, state);
+        } else if (token.type === 'text' && !state.inLink) {
+          linkifyText(token, linkify);
+        }
+      }
+    }
+  }
+}
 
-  if (!match || !match.length) {
+// Splits the text of the token into text and link child tokens.
+// marked renders the child tokens of a text token instead of its text.
+function linkifyText(token, linkify) {
+  const text = token.text;
+  const matches = linkify.match(text);
+
+  if (!matches) {
     return;
   }
 
-  return match[0];
+  const tokens = [];
+  let lastIndex = 0;
+  for (const match of matches) {
+    let start = match.index;
+    let end = match.lastIndex;
+    if (text.charAt(start - 1) === '<' && text.charAt(end) === '>') {
+      // Remove the angle brackets around a link like <example.com>.
+      start--;
+      end++;
+    }
+
+    if (start > lastIndex) {
+      tokens.push(createTextToken(text.slice(lastIndex, start), token.escaped));
+    }
+    tokens.push({
+      type: 'link',
+      raw: text.slice(start, end),
+      href: match.url,
+      title: null,
+      text: match.text,
+      tokens: [createTextToken(match.text, token.escaped)],
+    });
+    lastIndex = end;
+  }
+
+  if (lastIndex < text.length) {
+    tokens.push(createTextToken(text.slice(lastIndex), token.escaped));
+  }
+
+  token.tokens = tokens;
+}
+
+// Keeping the escaped flag leaves text inside raw html like <code> as it is.
+function createTextToken(text, escaped) {
+  return {
+    type: 'text',
+    raw: text,
+    text,
+    escaped,
+  };
 }
 
 function addTlds(linkify, tlds, tldsKeepOld) {
